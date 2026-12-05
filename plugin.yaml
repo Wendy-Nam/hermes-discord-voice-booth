@@ -1,0 +1,8 @@
+name: discord-voice-booth
+version: 1.0.0
+kind: standalone
+author: Wendy-Nam
+description: >
+  Lightweight zero-core-patch Discord voice booth plugin for Hermes Agent v0.23+:
+  auto-follows allowed users into voice channels, enables scoped auto-TTS inside
+  the bound voice room chat only, and auto-leaves (turning TTS back off) when empty.
