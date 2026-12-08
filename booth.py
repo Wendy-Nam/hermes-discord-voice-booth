@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import functools
 import logging
 import os
@@ -73,14 +74,17 @@ def _read_plugin_yaml_entry() -> dict[str, Any]:
 
 
 def load_booth_config(adapter: Any = None) -> VoiceBoothConfig:
-    """Resolve config from env vars -> plugins.entries.discord-voice-booth -> adapter.config.extra."""
+    """Resolve config from env vars -> settings -> plugin entry -> adapter.config.extra."""
     entry = _read_plugin_yaml_entry()
+    entry_settings = entry.get("settings") if isinstance(entry.get("settings"), dict) else {}
     extra = getattr(getattr(adapter, "config", None), "extra", None)
     extra_booth = extra.get("voice_booth") if isinstance(extra, dict) and isinstance(extra.get("voice_booth"), dict) else {}
 
     def pick(env_key: str, key: str, default: Any = None) -> Any:
         if env_key in os.environ:
             return os.environ[env_key]
+        if key in entry_settings:
+            return entry_settings[key]
         if key in entry:
             return entry[key]
         if key in extra_booth:
@@ -126,7 +130,7 @@ def resolve_runner(adapter: Any) -> Optional[Any]:
     if _is_voice_runner(direct):
         return direct
 
-    queue: list[tuple[Any, int]] = []
+    queue: deque[tuple[Any, int]] = deque()
     for attr in (
         "_fatal_error_handler",
         "_message_handler",
@@ -139,7 +143,7 @@ def resolve_runner(adapter: Any) -> Optional[Any]:
 
     seen: set[int] = set()
     while queue:
-        obj, depth = queue.pop(0)
+        obj, depth = queue.popleft()
         if obj is None or id(obj) in seen or depth > 3:
             continue
         seen.add(id(obj))
@@ -186,6 +190,26 @@ class VoiceBoothController:
         self.config = config or load_booth_config(adapter)
         self._guild_locks: dict[int, asyncio.Lock] = {}
         self._leave_tasks: dict[int, asyncio.Task[Any]] = {}
+        self._runner_cache: Optional[Any] = None
+
+    def _get_runner(self) -> Optional[Any]:
+        if _is_voice_runner(self._runner_cache):
+            return self._runner_cache
+        runner = resolve_runner(self.adapter)
+        if _is_voice_runner(runner):
+            self._runner_cache = runner
+            return runner
+        return None
+
+    def _clear_voice_input_if_idle(self) -> None:
+        if not hasattr(self.adapter, "_voice_input_callback"):
+            return
+        vc_map = getattr(self.adapter, "_voice_clients", None)
+        if isinstance(vc_map, dict) and any(
+            getattr(vc, "is_connected", lambda: True)() for vc in vc_map.values() if vc is not None
+        ):
+            return
+        self.adapter._voice_input_callback = None
 
     def _lock_for(self, guild_id: int) -> asyncio.Lock:
         return self._guild_locks.setdefault(guild_id, asyncio.Lock())
@@ -260,7 +284,7 @@ class VoiceBoothController:
     async def _join_channel(self, guild: Any, channel: Any) -> bool:
         guild_id = guild.id
         self._cancel_pending_leave(guild_id)
-        runner = resolve_runner(self.adapter)
+        runner = self._get_runner()
         if runner is None:
             logger.warning("[discord-voice-booth] GatewayRunner not ready yet; cannot bind voice callbacks")
             return False
@@ -290,13 +314,11 @@ class VoiceBoothController:
             joined = await self.adapter.join_voice_channel(channel, text_channel_id=channel.id)
         except Exception as exc:
             logger.warning("[discord-voice-booth] Failed auto-follow join to #%s: %s", getattr(channel, "name", channel.id), exc)
-            if hasattr(self.adapter, "_voice_input_callback"):
-                self.adapter._voice_input_callback = None
+            self._clear_voice_input_if_idle()
             return False
 
         if not joined:
-            if hasattr(self.adapter, "_voice_input_callback"):
-                self.adapter._voice_input_callback = None
+            self._clear_voice_input_if_idle()
             return False
 
         if isinstance(voice_text_channels, dict):
@@ -320,7 +342,7 @@ class VoiceBoothController:
         if self._has_allowed_human(bot_channel, guild):
             return
 
-        runner = resolve_runner(self.adapter)
+        runner = self._get_runner()
         voice_text_channels = getattr(self.adapter, "_voice_text_channels", None)
         bound_chat = (
             voice_text_channels.get(guild_id, expected_channel_id)
@@ -332,8 +354,7 @@ class VoiceBoothController:
             await self.adapter.leave_voice_channel(guild_id)
         except Exception as exc:
             logger.warning("[discord-voice-booth] Error leaving #%s: %s", getattr(bot_channel, "name", expected_channel_id), exc)
-        if hasattr(self.adapter, "_voice_input_callback"):
-            self.adapter._voice_input_callback = None
+        self._clear_voice_input_if_idle()
         logger.info("[discord-voice-booth] Auto-left empty voice booth #%s (%s)", getattr(bot_channel, "name", expected_channel_id), expected_channel_id)
 
     def _schedule_debounced_leave(self, guild: Any, channel_id: int) -> None:
@@ -346,7 +367,14 @@ class VoiceBoothController:
             async with self._lock_for(guild_id):
                 await self._leave_if_empty(guild, channel_id)
 
-        self._leave_tasks[guild_id] = asyncio.create_task(_delayed())
+        task = asyncio.create_task(_delayed())
+        self._leave_tasks[guild_id] = task
+
+        def _cleanup(done_task: asyncio.Task[Any]) -> None:
+            if self._leave_tasks.get(guild_id) is done_task:
+                self._leave_tasks.pop(guild_id, None)
+
+        task.add_done_callback(_cleanup)
 
     async def handle_voice_state_update(self, member: Any, before: Any, after: Any) -> None:
         """Auto-follow allowed users into voice booths and clean up when empty."""
@@ -380,7 +408,7 @@ class VoiceBoothController:
                     else:
                         self._schedule_debounced_leave(guild, bot_channel.id)
 
-    async def reconcile_on_startup(self) -> None:
+    async def reconcile_on_startup(self, retry_attempts: int = 5, retry_delay_sec: float = 0.5) -> None:
         """If an allowed user is already waiting in a voice booth when Hermes boots, follow in."""
         wait_until_ready = getattr(self.client, "wait_until_ready", None)
         if callable(wait_until_ready):
@@ -388,6 +416,11 @@ class VoiceBoothController:
                 await asyncio.wait_for(wait_until_ready(), timeout=30.0)
             except Exception:
                 return
+        for attempt in range(max(1, retry_attempts)):
+            if self._get_runner() is not None:
+                break
+            if attempt + 1 < retry_attempts and retry_delay_sec > 0:
+                await asyncio.sleep(retry_delay_sec)
         for guild in getattr(self.client, "guilds", None) or ():
             async with self._lock_for(guild.id):
                 for ch in getattr(guild, "voice_channels", None) or ():

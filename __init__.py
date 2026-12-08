@@ -10,7 +10,8 @@ from .booth import VoiceBoothController, load_booth_config
 logger = logging.getLogger("hermes.plugins.discord_voice_booth")
 
 # Hold strong references per adapter so background startup reconciliations are not GC'd.
-_CONTROLLERS: list[VoiceBoothController] = []
+_CONTROLLERS: dict[int, VoiceBoothController] = {}
+_WIRED_PAIRS: set[tuple[int, int]] = set()
 
 
 def _wire_discord_voice_booth(native, adapter) -> None:
@@ -29,13 +30,18 @@ def _wire_discord_voice_booth(native, adapter) -> None:
         )
         return
 
-    controller = VoiceBoothController(native, adapter, cfg)
-    _CONTROLLERS.append(controller)
+    pair_key = (id(native), id(adapter))
+    if pair_key in _WIRED_PAIRS:
+        return
 
     add_listener = getattr(native, "add_listener", None)
     if not callable(add_listener):
         logger.warning("[discord-voice-booth] Discord client lacks add_listener(); skipping")
         return
+
+    controller = VoiceBoothController(native, adapter, cfg)
+    _CONTROLLERS[id(adapter)] = controller
+    _WIRED_PAIRS.add(pair_key)
 
     add_listener(controller.handle_voice_state_update, "on_voice_state_update")
     logger.info(

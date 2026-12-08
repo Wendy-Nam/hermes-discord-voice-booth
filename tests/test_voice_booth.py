@@ -24,12 +24,14 @@ if PKG_NAME not in sys.modules:
     sys.modules[PKG_NAME] = pkg_mod
     pkg_spec.loader.exec_module(pkg_mod)
 
-from discord_voice_booth import register  # noqa: E402
+from discord_voice_booth import _wire_discord_voice_booth, register  # noqa: E402
 from discord_voice_booth.booth import (  # noqa: E402
     VoiceBoothConfig,
     VoiceBoothController,
+    load_booth_config,
     resolve_runner,
 )
+import discord_voice_booth.booth as booth_mod  # noqa: E402
 
 GUILD_ID = 10001
 VOICE_ROOM_A = 20001
@@ -236,6 +238,109 @@ class DiscordVoiceBoothTests(unittest.TestCase):
         factory(def_client, def_adapter)
         self.assertEqual(len(def_client.listeners), 1)
         self.assertEqual(def_client.listeners[0][0], "on_voice_state_update")
+
+    def test_load_booth_config_reads_nested_settings_block(self):
+        orig = booth_mod._read_plugin_yaml_entry
+        booth_mod._read_plugin_yaml_entry = lambda: {
+            "settings": {
+                "channel_ids": [VOICE_ROOM_A],
+                "tts_mode": "voice_only",
+                "leave_delay_sec": 5.0,
+            }
+        }
+        try:
+            cfg = load_booth_config()
+            self.assertEqual(cfg.channel_ids, frozenset({VOICE_ROOM_A}))
+            self.assertEqual(cfg.tts_mode, "voice_only")
+            self.assertEqual(cfg.leave_delay_sec, 5.0)
+        finally:
+            booth_mod._read_plugin_yaml_entry = orig
+
+    def test_multi_guild_leave_keeps_voice_input_callback_until_all_guilds_leave(self):
+        async def scenario():
+            runner = _FakeRunner()
+            adapter = _FakeAdapter(runner)
+            client = _FakeClient()
+            cfg = VoiceBoothConfig(leave_delay_sec=0.0, join_on_startup=False)
+            ctrl = VoiceBoothController(client, adapter, cfg)
+
+            g1 = SimpleNamespace(id=10001, voice_channels=[])
+            g2 = SimpleNamespace(id=10002, voice_channels=[])
+            h1 = SimpleNamespace(id=ALLOWED_USER_ID, bot=False, guild=g1)
+            h2 = SimpleNamespace(id=ALLOWED_USER_ID, bot=False, guild=g2)
+            r1 = _make_channel(VOICE_ROOM_A, g1, "booth-1", members=[h1])
+            r2 = _make_channel(VOICE_ROOM_B, g2, "booth-2", members=[h2])
+
+            await ctrl.handle_voice_state_update(h1, SimpleNamespace(channel=None), SimpleNamespace(channel=r1))
+            await ctrl.handle_voice_state_update(h2, SimpleNamespace(channel=None), SimpleNamespace(channel=r2))
+            self.assertIsNotNone(adapter._voice_input_callback)
+
+            r1.members = []
+            await ctrl.handle_voice_state_update(h1, SimpleNamespace(channel=r1), SimpleNamespace(channel=None))
+            self.assertIsNotNone(adapter._voice_input_callback)
+
+            r2.members = []
+            await ctrl.handle_voice_state_update(h2, SimpleNamespace(channel=r2), SimpleNamespace(channel=None))
+            self.assertIsNone(adapter._voice_input_callback)
+
+        asyncio.run(scenario())
+
+    def test_reconcile_on_startup_retries_until_runner_ready_and_caches_runner(self):
+        async def scenario():
+            runner = _FakeRunner()
+            adapter = _FakeAdapter(runner)
+            # Detach runner references initially
+            saved_msg = adapter._message_handler
+            saved_fatal = adapter._fatal_error_handler
+            adapter._message_handler = lambda _e: None
+            adapter._fatal_error_handler = None
+
+            guild = SimpleNamespace(id=GUILD_ID, voice_channels=[])
+            human = SimpleNamespace(id=ALLOWED_USER_ID, bot=False, guild=guild)
+            room = _make_channel(VOICE_ROOM_A, guild, "booth-1", members=[human])
+            guild.voice_channels = [room]
+            client = _FakeClient(guilds=[guild])
+            ctrl = VoiceBoothController(client, adapter, VoiceBoothConfig(join_on_startup=True))
+
+            async def attach_later():
+                await asyncio.sleep(0.02)
+                adapter._message_handler = saved_msg
+                adapter._fatal_error_handler = saved_fatal
+
+            await asyncio.gather(
+                ctrl.reconcile_on_startup(retry_attempts=6, retry_delay_sec=0.01),
+                attach_later(),
+            )
+            self.assertEqual(adapter.join_calls, [(VOICE_ROOM_A, VOICE_ROOM_A)])
+            self.assertIs(ctrl._runner_cache, runner)
+
+        asyncio.run(scenario())
+
+    def test_debounced_leave_cleans_task_dict_and_rewire_is_idempotent(self):
+        async def scenario():
+            runner = _FakeRunner()
+            adapter = _FakeAdapter(runner)
+            client = _FakeClient()
+            cfg = VoiceBoothConfig(leave_delay_sec=0.01, join_on_startup=False)
+            ctrl = VoiceBoothController(client, adapter, cfg)
+
+            guild = SimpleNamespace(id=GUILD_ID, voice_channels=[])
+            human = SimpleNamespace(id=ALLOWED_USER_ID, bot=False, guild=guild)
+            room = _make_channel(VOICE_ROOM_A, guild, "booth-1", members=[human])
+
+            await ctrl.handle_voice_state_update(human, SimpleNamespace(channel=None), SimpleNamespace(channel=room))
+            room.members = []
+            await ctrl.handle_voice_state_update(human, SimpleNamespace(channel=room), SimpleNamespace(channel=None))
+            self.assertIn(GUILD_ID, ctrl._leave_tasks)
+            await asyncio.sleep(0.05)
+            self.assertNotIn(GUILD_ID, ctrl._leave_tasks)
+
+            # Re-wiring same (client, adapter) must not add duplicate listeners
+            _wire_discord_voice_booth(client, adapter)
+            _wire_discord_voice_booth(client, adapter)
+            self.assertEqual(len(client.listeners), 1)
+
+        asyncio.run(scenario())
 
 
 if __name__ == "__main__":
