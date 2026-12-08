@@ -51,6 +51,9 @@ def _parse_bool(raw: Any, default: bool) -> bool:
     return str(raw).strip().lower() not in {"0", "false", "no", "off", ""}
 
 
+# Note: Audio playback uses Hermes Agent's configured `tts.*` settings in config.yaml.
+# Recommended free Korean/multilingual default: tts.provider="edge",
+# tts.edge.voice="ko-KR-HyunsuMultilingualNeural", tts.edge.speed=1.3.
 @dataclass(frozen=True)
 class VoiceBoothConfig:
     enabled: bool = True

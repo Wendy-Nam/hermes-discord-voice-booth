@@ -36,6 +36,20 @@ Configure via `config.yaml` (`plugins.entries.discord-voice-booth`) or environme
 | `HERMES_VOICE_BOOTH_LEAVE_DELAY` | `leave_delay_sec` | `2.0` | Debounce seconds before leaving empty booth |
 | `HERMES_VOICE_BOOTH_JOIN_ON_STARTUP` | `join_on_startup` | `true` | Auto-join if allowed user is already in a booth on startup |
 
+## Recommended TTS Setup (Korean / Free Default)
+
+Voice booths speak using Hermes Agent's configured `tts.*` provider. For natural Korean/English speech without needing a paid TTS API key, we recommend setting Edge TTS with `ko-KR-HyunsuMultilingualNeural` in your `config.yaml`:
+
+```yaml
+tts:
+  provider: edge
+  edge:
+    voice: ko-KR-HyunsuMultilingualNeural
+    speed: 1.3
+```
+
+If you already use another provider (e.g., `elevenlabs` or `openai`), keep your existing `tts.provider` configuration as-is.
+
 ## Requirements
 
 Hermes Discord voice dependencies already built into `hermes-agent[discord]` (`discord.py`, `PyNaCl`, `davey`, `ffmpeg`, plus your configured STT & TTS providers). Verify with:
